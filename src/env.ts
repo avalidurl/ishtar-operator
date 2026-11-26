@@ -41,15 +41,30 @@ export interface Env {
 
   /** Dynamic Workflows (LIVE when DYNAMIC_MISSIONS="true"): the runtime-generated-mission engine.
    *  Needs the Worker Loader open-beta entitlement on the account to deploy (DEPLOY.md). */
-  LOADER: WorkerLoaderLike;
-  DYNAMIC_WORKFLOWS: Workflow;
+  LOADER?: WorkerLoaderLike;
+  DYNAMIC_WORKFLOWS?: Workflow;
 
   /** SECRET — founder bearer gate for POST /admin/* routes. Never logged/echoed. */
   ACCESS_KEY: string;
   /** SECRET — Slack app signing secret; verifies POST /slack authenticity. Never log. */
-  SLACK_SIGNING_SECRET: string;
+  SLACK_SIGNING_SECRET?: string;
   /** SECRET — Slack bot OAuth token (xoxb-…) for chat.postMessage. Never log. */
-  SLACK_BOT_TOKEN: string;
+  SLACK_BOT_TOKEN?: string;
+
+  /** SECRET — the ONE Telegram bot token (shared by both agents). Unset until the founder creates the bot. */
+  TELEGRAM_BOT_TOKEN?: string;
+  /** SECRET — must equal the X-Telegram-Bot-Api-Secret-Token header on /telegram. */
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  /** SECRET — one-time code: the first private `/start <code>` pairs the founder. */
+  TELEGRAM_PAIRING_CODE?: string;
+  /** Optional var — hard-lock to a numeric Telegram user id (skips pairing). */
+  TELEGRAM_FOUNDER_ID?: string;
+  /** Service binding → ishtar-intern's private InternRpc entrypoint. */
+  INTERN?: {
+    chat(text: string, threadKey: string): Promise<string>;
+    pendingPings(): Promise<string[]>;
+    status(): Promise<string>;
+  };
 
   /** Optional — lock Slack to one workspace (team_id "T…"). Empty = any. */
   SLACK_TEAM_ID?: string;

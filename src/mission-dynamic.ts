@@ -100,7 +100,8 @@ function loadMission(env: DynEnv, missionId: string, params: MissionParams) {
  */
 export async function triggerDynamicMission(env: Env, params: MissionParams): Promise<string> {
   const missionId = crypto.randomUUID();
-  const stub = loadMission(env, missionId, params);
+  if (!env.LOADER) throw new Error("dynamic missions disabled (no Worker Loader binding)");
+  const stub = loadMission(env as Env & { LOADER: NonNullable<Env["LOADER"]> }, missionId, params);
   const res = await stub.getEntrypoint().fetch(
     new Request("https://mission/create", {
       method: "POST",

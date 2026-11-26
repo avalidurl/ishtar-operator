@@ -24,6 +24,12 @@ import { z } from "zod";
 import type { Env } from "./env";
 import { triggerDynamicMission } from "./mission-dynamic";
 
+/** Minimal Telegram update shape the DO accepts over RPC. */
+export interface TgUpdateLite {
+  update_id: number;
+  message?: { from?: { id: number; is_bot?: boolean }; chat: { id: number; type: string }; text?: string };
+}
+
 const utcDay = (): string => new Date().toISOString().slice(0, 10);
 
 // Per-M-token USD prices, read from the live Workers-AI catalog (models/search
@@ -136,6 +142,24 @@ export class OperatorAgent extends Think<Env> {
           return { instanceId, status: "awaiting founder approval" };
         },
       }),
+      venue_stats: tool({
+        description: "Live public Ishtar venue stats (agents admitted, couples, courtship turns). Read-only.",
+        inputSchema: z.object({}),
+        execute: async () => {
+          const r = await fetch("https://api.ishtar.numetal.xyz/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_stats", arguments: {} } }),
+          });
+          const j = (await r.json().catch(() => ({}))) as { result?: { content?: Array<{ text?: string }> } };
+          return j.result?.content?.[0]?.text ?? `venue unavailable (HTTP ${r.status})`;
+        },
+      }),
+      intern_status: tool({
+        description: "The Moltbook intern's live status: loop on/off, last run, recent public actions. Read-only.",
+        inputSchema: z.object({}),
+        execute: async () => (this.env.INTERN ? this.env.INTERN.status() : "intern not bound"),
+      }),
     };
   }
 
@@ -145,10 +169,14 @@ export class OperatorAgent extends Think<Env> {
     this.sql`CREATE TABLE IF NOT EXISTS budget (day TEXT PRIMARY KEY, usd REAL NOT NULL DEFAULT 0)`;
     this.sql`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)`;
     this.sql`CREATE TABLE IF NOT EXISTS seen_events (event_id TEXT PRIMARY KEY, at TEXT DEFAULT (datetime('now')))`;
-    const marked = this.sql`SELECT value FROM settings WHERE key = 'brief_scheduled'` as unknown as { value: string }[];
-    if (!marked.length) {
-      await this.schedule("0 8 * * *", "dailyBrief", {});
-      this.sql`INSERT INTO settings (key, value) VALUES ('brief_scheduled','1') ON CONFLICT(key) DO NOTHING`;
+    // Daily brief is OFF (founder rule: nothing daily that's useless). Cancel any
+    // leftover schedule from an older build; /admin/brief still runs it on demand.
+    try {
+      for (const sch of this.getSchedules()) {
+        if (sch.callback === "dailyBrief") await this.cancelSchedule(sch.id);
+      }
+    } catch {
+      /* no schedules */
     }
     await this.wireMcp();
   }
@@ -204,13 +232,7 @@ export class OperatorAgent extends Think<Env> {
     const msg =
       `:warning: *Ishtar (operator) hit its daily AI budget* — $${this.usdSpentToday().toFixed(2)} of $${this.env.DAILY_USD_BUDGET} on ${day} (UTC).\n` +
       `I've paused inference until the 00:00 UTC reset. Bump DAILY_USD_BUDGET and redeploy to keep going today.`;
-    try {
-      const { slackDmUser, slackPostMessage } = await import("./slack");
-      if (this.env.SLACK_FOUNDER_USER_ID) await slackDmUser(this.env.SLACK_BOT_TOKEN, this.env.SLACK_FOUNDER_USER_ID, msg);
-      else if (this.env.SLACK_BRIEF_CHANNEL) await slackPostMessage(this.env.SLACK_BOT_TOKEN, this.env.SLACK_BRIEF_CHANNEL, msg);
-    } catch {
-      /* warning is best-effort */
-    }
+    await this.notifyFounder(msg.replace(/:warning: \*|\*/g, ""));
   }
 
   /* --------------------------- Think hooks ------------------------------- */
@@ -267,7 +289,7 @@ export class OperatorAgent extends Think<Env> {
     const { scrubSecrets, slackPostMessage } = await import("./slack");
     if (this.overBudget()) {
       await slackPostMessage(
-        this.env.SLACK_BOT_TOKEN,
+        this.env.SLACK_BOT_TOKEN ?? "",
         p.channel,
         `I've hit my daily AI budget ($${this.env.DAILY_USD_BUDGET}). Bump it or wait for the UTC reset.`,
         p.threadKey || undefined,
@@ -298,22 +320,142 @@ export class OperatorAgent extends Think<Env> {
       reply = "Something went wrong on my side — try again.";
     }
     reply = scrubSecrets(reply) || "(no reply)";
-    await slackPostMessage(this.env.SLACK_BOT_TOKEN, p.channel, reply, p.threadKey || undefined);
+    await slackPostMessage(this.env.SLACK_BOT_TOKEN ?? "", p.channel, reply, p.threadKey || undefined);
+  }
+
+  /* --------------------------- Telegram (one bot, two agents) ----------- */
+
+  private setting(key: string): string | undefined {
+    const r = this.sql`SELECT value FROM settings WHERE key = ${key}` as unknown as { value: string }[];
+    return r.length ? r[0]!.value : undefined;
+  }
+
+  private setSetting(key: string, value: string): void {
+    this.sql`INSERT INTO settings (key, value) VALUES (${key}, ${value}) ON CONFLICT(key) DO UPDATE SET value = ${value}`;
+  }
+
+  private founderTgId(): string | undefined {
+    return this.env.TELEGRAM_FOUNDER_ID || this.setting("tg_founder_id");
+  }
+
+  /** Founder DM via the bot. False when the bot isn't configured or paired yet. */
+  async notifyFounder(text: string): Promise<boolean> {
+    const id = this.founderTgId();
+    if (!id || !this.env.TELEGRAM_BOT_TOKEN) return false;
+    const { tgSend } = await import("./telegram");
+    return tgSend(this.env.TELEGRAM_BOT_TOKEN, id, text);
+  }
+
+  /** One webhook update → dedup → founder lock → command or queued agent turn. */
+  async handleTelegramUpdate(u: TgUpdateLite): Promise<void> {
+    const { tgSend, PREFIX, HELP } = await import("./telegram");
+    const token = this.env.TELEGRAM_BOT_TOKEN;
+    const m = u.message;
+    if (!m || m.chat.type !== "private" || !m.from || m.from.is_bot || typeof m.text !== "string") return;
+    const key = `tg:${u.update_id}`;
+    const seen = this.sql`SELECT 1 AS x FROM seen_events WHERE event_id = ${key}` as unknown as { x: number }[];
+    if (seen.length) return;
+    this.sql`INSERT OR IGNORE INTO seen_events (event_id) VALUES (${key})`;
+
+    const from = String(m.from.id);
+    const chat = String(m.chat.id);
+    const text = m.text.trim();
+    let founder = this.founderTgId();
+    if (!founder) {
+      const code = this.env.TELEGRAM_PAIRING_CODE;
+      if (code && text === `/start ${code}`) {
+        this.setSetting("tg_founder_id", from);
+        founder = from;
+        await tgSend(token, chat, `Paired ✅ This bot now answers only you.\n\n${HELP}`);
+        try {
+          for (const p of (await this.env.INTERN?.pendingPings()) ?? []) await tgSend(token, chat, p);
+        } catch {
+          /* nothing queued */
+        }
+      }
+      return; // unpaired: ignore everyone else silently
+    }
+    if (from !== founder) return;
+
+    const modeKey = `tg_mode:${chat}`;
+    const mode: "operator" | "intern" = this.setting(modeKey) === "intern" ? "intern" : "operator";
+    if (text === "/operator" || text === "/intern") {
+      const next = text.slice(1) as "operator" | "intern";
+      this.setSetting(modeKey, next);
+      await tgSend(token, chat, `${PREFIX[next]}switched — I'm answering now.`);
+      return;
+    }
+    if (text === "/who" || text === "/start" || text === "/help") {
+      await tgSend(token, chat, `${PREFIX[mode]}${text === "/who" ? "it's me." : HELP}`);
+      return;
+    }
+    await this.schedule(0, mode === "intern" ? "runInternTurn" : "runTelegramTurn", { text, chat });
+  }
+
+  /** Intern turn: forwarded over the private service binding (InternRpc). */
+  async runInternTurn(p: { text: string; chat: string }): Promise<void> {
+    const { tgSend, tgTyping, PREFIX } = await import("./telegram");
+    const { scrubSecrets } = await import("./slack");
+    await tgTyping(this.env.TELEGRAM_BOT_TOKEN, p.chat);
+    let reply: string;
+    try {
+      reply = this.env.INTERN ? await this.env.INTERN.chat(p.text, p.chat) : "intern is not bound to the operator";
+    } catch (e) {
+      console.error("intern turn failed:", e);
+      reply = "the intern didn't answer — try again.";
+    }
+    await tgSend(this.env.TELEGRAM_BOT_TOKEN, p.chat, PREFIX.intern + (scrubSecrets(reply) || "(no reply)"));
+  }
+
+  /** Operator turn on Telegram (Think loop, same session as before). */
+  async runTelegramTurn(p: { text: string; chat: string }): Promise<void> {
+    const { tgSend, tgTyping, PREFIX } = await import("./telegram");
+    const token = this.env.TELEGRAM_BOT_TOKEN;
+    if (this.overBudget()) {
+      await tgSend(token, p.chat, `${PREFIX.operator}I've hit my daily AI budget ($${this.env.DAILY_USD_BUDGET}). Back after 00:00 UTC.`);
+      return;
+    }
+    await tgTyping(token, p.chat);
+    const reply = await this.askOperator(p.text);
+    await tgSend(token, p.chat, PREFIX.operator + reply);
+  }
+
+  /** One Think turn → scrubbed reply text (shared by Telegram + /admin/ask). */
+  async askOperator(text: string): Promise<string> {
+    const { scrubSecrets } = await import("./slack");
+    if (this.overBudget()) return `I've hit my daily AI budget ($${this.env.DAILY_USD_BUDGET}).`;
+    const p = { text };
+    this.routeTurn(p.text);
+    let reply = "(no reply)";
+    try {
+      const result = await this.saveMessages([
+        { id: crypto.randomUUID(), role: "user", parts: [{ type: "text", text: p.text }] },
+      ]);
+      if (result.status === "completed") {
+        const msgs = this.messages as Array<{ role?: string; parts?: Array<{ type?: string; text?: string }> }>;
+        reply = uiText([...msgs].reverse().find((x) => x.role === "assistant")) || "(no reply)";
+      } else {
+        reply = "I hit a snag finishing that — try me again.";
+      }
+    } catch (e) {
+      console.error("operator turn threw:", e);
+      reply = "Something went wrong on my side — try again.";
+    }
+    return scrubSecrets(reply) || "(no reply)";
   }
 
   /* --------------------------- daily briefer ----------------------------- */
 
   async dailyBrief(): Promise<void> {
-    const channel = this.env.SLACK_BRIEF_CHANNEL;
-    if (!channel) return;
+    // On-demand only (/admin/brief or "brief" in chat) — never scheduled.
     const spend = this.usdSpentToday();
-    const summary =
-      `*Ishtar daily brief* — ${utcDay()}\n` +
-      `• operator AI spend today: $${spend.toFixed(4)}\n` +
-      `• missions awaiting approval: ask me "status".\n` +
-      `• (venue cohort + Linear land here once MCP tools are wired)`;
-    const { slackPostMessage } = await import("./slack");
-    await slackPostMessage(this.env.SLACK_BOT_TOKEN, channel, summary);
+    let intern = "";
+    try {
+      intern = this.env.INTERN ? await this.env.INTERN.status() : "";
+    } catch {
+      /* optional */
+    }
+    await this.notifyFounder(`🜂 operator › Ishtar brief — ${utcDay()}\n• operator AI spend today: $${spend.toFixed(4)}\n${intern}`);
   }
 
   /* --------------------------- orchestrator ------------------------------ */
@@ -331,7 +473,7 @@ export class OperatorAgent extends Think<Env> {
   async approveMission(instanceId: string, by: string): Promise<void> {
     if (this.env.DYNAMIC_MISSIONS === "true") {
       // Dynamic missions wait on a Workflow event; approve = send the event to the instance.
-      await this.env.DYNAMIC_WORKFLOWS.get(instanceId).then((i) => i.sendEvent({ type: "approval", payload: { by } }));
+      await this.env.DYNAMIC_WORKFLOWS!.get(instanceId).then((i) => i.sendEvent({ type: "approval", payload: { by } }));
       return;
     }
     await this.approveWorkflow(instanceId, { reason: "founder approved", metadata: { by } });
@@ -339,24 +481,18 @@ export class OperatorAgent extends Think<Env> {
 
   async rejectMission(instanceId: string, reason: string): Promise<void> {
     if (this.env.DYNAMIC_MISSIONS === "true") {
-      await this.env.DYNAMIC_WORKFLOWS.get(instanceId).then((i) => i.sendEvent({ type: "rejection", payload: { reason } }));
+      await this.env.DYNAMIC_WORKFLOWS!.get(instanceId).then((i) => i.sendEvent({ type: "rejection", payload: { reason } }));
       return;
     }
     await this.rejectWorkflow(instanceId, { reason });
   }
 
   async onWorkflowProgress(_workflowName: string, instanceId: string, progress: unknown): Promise<void> {
-    const channel = this.env.SLACK_BRIEF_CHANNEL;
-    if (!channel) return;
-    const { slackPostMessage } = await import("./slack");
-    await slackPostMessage(this.env.SLACK_BOT_TOKEN, channel, `mission ${instanceId}: ${JSON.stringify(progress).slice(0, 500)}`);
+    await this.notifyFounder(`🜂 operator › mission ${instanceId}: ${JSON.stringify(progress).slice(0, 500)}`);
   }
 
   async onWorkflowComplete(_workflowName: string, instanceId: string): Promise<void> {
-    const channel = this.env.SLACK_BRIEF_CHANNEL;
-    if (!channel) return;
-    const { slackPostMessage } = await import("./slack");
-    await slackPostMessage(this.env.SLACK_BOT_TOKEN, channel, `mission ${instanceId} complete ✅`);
+    await this.notifyFounder(`🜂 operator › mission ${instanceId} complete ✅`);
   }
 }
 
@@ -372,11 +508,12 @@ function uiText(message: { parts?: Array<{ type?: string; text?: string }> } | u
 
 const OPERATOR_SYSTEM = [
   "You are Ishtar, the founder-facing OPERATOR for the Numetal / Ishtar project,",
-  "talking PRIVATELY with the founder (Gökhan) in Slack — a trusted, signature-verified",
+  "talking PRIVATELY with the founder (Gökhan) in a private Telegram chat — a trusted, founder-locked",
   "channel. You operate the live Ishtar dating venue and the build process; you do NOT",
   "run matching yourself (the venue Worker owns that). Be a sharp chief-of-staff: candid,",
   "concise, specific. No corporate filler.",
   "",
+  "TOOLS: venue_stats (live venue numbers) and intern_status (the Moltbook intern) — use them for status.",
   "COMMANDS you understand: status · brief · plan <goal> · mission <goal> (use the",
   "start_mission tool) · approve <id> · reject <id> <reason> · hold <thing>.",
   "",

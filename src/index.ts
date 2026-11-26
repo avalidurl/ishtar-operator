@@ -7,6 +7,8 @@
  *                                        (HMAC-SHA256) + team/founder allowlist;
  *                                        acks 200 fast, runs the turn in waitUntil,
  *                                        routes by team_id to the workspace's Agent DO.
+ *  - POST /telegram                   — the ONE Telegram bot for both agents (secret-token
+ *                                        header + founder lock; /operator | /intern switch).
  *  - POST /admin/mission              — founder: start an approval-gated build mission.
  *  - POST /admin/missions/:id/approve — founder: approve a waiting mission.
  *  - POST /admin/missions/:id/reject  — founder: reject a waiting mission.
@@ -17,11 +19,13 @@
  * The DO class (OperatorAgent) and the Workflow class (MissionWorkflow) are
  * exported here so Wrangler can bind them.
  */
+import { WorkerEntrypoint } from "cloudflare:workers";
 import { getAgentByName } from "agents";
 import { Hono } from "hono";
 import { OperatorAgent } from "./agent";
 import type { Env } from "./env";
 import { type SlackEnvelope, timingSafeEqual, verifySlackSignature } from "./slack";
+import type { TgUpdate } from "./telegram";
 
 export { OperatorAgent } from "./agent";
 export { MissionWorkflow } from "./missions";
@@ -117,6 +121,28 @@ app.post("/slack", async (c) => {
   return c.json({ ok: true });
 });
 
+/* ------------------------------ telegram ------------------------------ */
+
+app.post("/telegram", async (c) => {
+  const want = c.env.TELEGRAM_WEBHOOK_SECRET;
+  const got = c.req.header("x-telegram-bot-api-secret-token") ?? "";
+  if (!want || !timingSafeEqual(got, want)) return c.json({ error: "unauthorized" }, 401);
+  const update = (await c.req.json().catch(() => null)) as TgUpdate | null;
+  if (update && typeof update.update_id === "number") {
+    c.executionCtx.waitUntil(
+      (async () => {
+        try {
+          const agent = await getAgentByName(c.env.OperatorAgent, "operator");
+          await agent.handleTelegramUpdate(update);
+        } catch (e) {
+          console.error("telegram update failed:", e);
+        }
+      })(),
+    );
+  }
+  return c.json({ ok: true });
+});
+
 /* ------------------------------- admin -------------------------------- */
 
 async function adminAgent(c: { env: Env; req: { query: (k: string) => string | undefined } }) {
@@ -153,6 +179,19 @@ app.post("/admin/missions/:id/reject", async (c) => {
   return c.json({ ok: true });
 });
 
+/** Founder: ask either agent directly (testing without Telegram). Body {agent, text}. */
+app.post("/admin/ask", async (c) => {
+  if (!isFounder(c)) return c.json({ error: "unauthorized" }, 401);
+  const b = (await c.req.json().catch(() => ({}))) as { agent?: string; text?: string };
+  if (!b.text) return c.json({ error: "text required" }, 400);
+  if (b.agent === "intern") {
+    if (!c.env.INTERN) return c.json({ error: "intern not bound" }, 500);
+    return c.json({ agent: "intern", reply: await c.env.INTERN.chat(b.text, "admin") });
+  }
+  const agent = await adminAgent(c);
+  return c.json({ agent: "operator", reply: await agent.askOperator(b.text) });
+});
+
 app.post("/admin/brief", async (c) => {
   if (!isFounder(c)) return c.json({ error: "unauthorized" }, 401);
   const agent = await adminAgent(c);
@@ -171,5 +210,16 @@ app.post("/admin/brief", async (c) => {
 // The Hetzner box was Tailscale-only and structurally never had this. Unknown
 // paths now 404. (getAgentByName still works — it's the binding, not this route.)
 app.all("*", (c) => c.json({ error: "not_found" }, 404));
+
+/**
+ * Private RPC entrypoint for the intern Worker's service binding: founder pings
+ * go out through the one Telegram bot. Not reachable from the internet.
+ */
+export class OperatorRpc extends WorkerEntrypoint<Env> {
+  async notifyFounder(text: string): Promise<boolean> {
+    const agent = await getAgentByName(this.env.OperatorAgent, "operator");
+    return agent.notifyFounder(String(text ?? "").slice(0, 3800));
+  }
+}
 
 export default app;
