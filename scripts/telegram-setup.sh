@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # One-time setup for the ONE Telegram bot that fronts both Ishtar agents.
-#   bash ~/GitHub/gokhan-vc/ishtar-operator/scripts/telegram-setup.sh
+#   bash ~/GitHub/ishtar-operator/scripts/telegram-setup.sh
 # Asks for the BotFather token (hidden input), stores it + a fresh webhook secret +
 # a one-time pairing code as Worker secrets on ishtar-operator, registers the
 # webhook, and prints the /start line to send the bot. Nothing secret is echoed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-WORKER_URL="https://ishtar-operator.cloudflare-ooc0z.workers.dev"
+WORKER_URL="https://ishtar-operator.gokhanturhan.workers.dev"
 set -a; . "$HOME/.config/agent-secrets/cloudflare/.env"; set +a
 export CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN:-${CF_API_TOKEN:-}}" CLOUDFLARE_ACCOUNT_ID=f67860843758c41ea966d6658df62ca8
 
